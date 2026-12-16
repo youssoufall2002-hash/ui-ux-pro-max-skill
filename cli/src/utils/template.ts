@@ -19,8 +19,12 @@ export interface PlatformConfig {
   installType: 'full' | 'reference';
   folderStructure: {
     root: string;
+    // Root used instead of `root` for --global installs, when the assistant
+    // reads personal skills from a different home folder (copilot: ~/.copilot).
+    globalRoot?: string;
     skillPath: string;
     filename: string;
+    dataPath?: string;
   };
   scriptPath: string;
   frontmatter: Record<string, string> | null;
@@ -31,6 +35,18 @@ export interface PlatformConfig {
   description: string;
   skillOrWorkflow: string;
 }
+
+/**
+ * Layouts an earlier CLI version installed and the current layout replaces.
+ * Paths are relative to the install base (project or home directory).
+ */
+const LEGACY_LAYOUTS: Record<string, { skillFiles: string[]; skillsParents: string[] }> = {
+  // Copilot used a prompt file in .github/prompts/ before it loaded Agent Skills.
+  copilot: {
+    skillFiles: ['.github/prompts/ui-ux-pro-max.prompt.md'],
+    skillsParents: ['.github/prompts'],
+  },
+};
 
 // Map AIType to platform config file name
 const AI_TO_PLATFORM: Record<string, string> = {
@@ -53,6 +69,13 @@ const AI_TO_PLATFORM: Record<string, string> = {
   warp: 'warp',
   augment: 'augment',
   codewhale: 'codewhale',
+  zcode: 'zcode',
+  kimi: 'kimi',
+  minimax: 'minimax',
+  amazonq: 'amazonq',
+  openclaw: 'openclaw',
+  autoclaw: 'autoclaw',
+  universal: 'universal',
 };
 
 async function exists(path: string): Promise<boolean> {
@@ -76,6 +99,14 @@ export async function loadPlatformConfig(aiType: string): Promise<PlatformConfig
   const configPath = join(ASSETS_DIR, 'templates', 'platforms', `${platformName}.json`);
   const content = await readFile(configPath, 'utf-8');
   return JSON.parse(content) as PlatformConfig;
+}
+
+/**
+ * The folder a platform installs into, relative to the project (local) or
+ * home directory (global).
+ */
+export function platformRoot(config: PlatformConfig, isGlobal: boolean): string {
+  return (isGlobal && config.folderStructure.globalRoot) || config.folderStructure.root;
 }
 
 /**
@@ -124,18 +155,41 @@ function renderFrontmatter(frontmatter: Record<string, string> | null): string {
 }
 
 /**
+ * Resolve {{#QR}}...{{/QR}} / {{#NOQR}}...{{/NOQR}} pairs so platforms that
+ * omit the inlined Quick Reference do not tell the agent to read empty
+ * "sections above".
+ */
+function applyQuickReferenceVariants(content: string, includeQuickReference: boolean): string {
+  const drop = includeQuickReference
+    ? /\{\{#NOQR\}\}[\s\S]*?\{\{\/NOQR\}\}/g
+    : /\{\{#QR\}\}[\s\S]*?\{\{\/QR\}\}/g;
+  const keep = includeQuickReference
+    ? /\{\{#QR\}\}([\s\S]*?)\{\{\/QR\}\}/g
+    : /\{\{#NOQR\}\}([\s\S]*?)\{\{\/NOQR\}\}/g;
+  return content.replace(drop, '').replace(keep, '$1');
+}
+
+/**
  * Render skill file content from template
  * When isGlobal=true, rewrites script paths to use ~/{root}/ prefix
  */
 export async function renderSkillFile(config: PlatformConfig, isGlobal = false): Promise<string> {
   // Load base template
   let content = await loadTemplate('base/skill-content.md');
+  content = applyQuickReferenceVariants(content, config.sections.quickReference);
 
   // Load quick reference if needed
   let quickReferenceContent = '';
   if (config.sections.quickReference) {
     quickReferenceContent = await loadTemplate('base/quick-reference.md');
   }
+
+  // scriptPath is relative to the platform root. Generated commands run from
+  // the user's project root, so local installs need the platform root prefix;
+  // global installs need the same path anchored at the user's home directory.
+  const rootedScriptPath = `${platformRoot(config, isGlobal)}/${config.scriptPath}`
+    .replace(/\/{2,}/g, '/');
+  const commandScriptPath = isGlobal ? `~/${rootedScriptPath}` : rootedScriptPath;
 
   // Build the final content
   const frontmatter = renderFrontmatter(config.frontmatter);
@@ -147,18 +201,9 @@ export async function renderSkillFile(config: PlatformConfig, isGlobal = false):
   content = content
     .replace(/\{\{TITLE\}\}/g, config.title)
     .replace(/\{\{DESCRIPTION\}\}/g, config.description)
-    .replace(/\{\{SCRIPT_PATH\}\}/g, config.scriptPath)
+    .replace(/\{\{SCRIPT_PATH\}\}/g, commandScriptPath)
     .replace(/\{\{SKILL_OR_WORKFLOW\}\}/g, config.skillOrWorkflow)
     .replace(/\{\{QUICK_REFERENCE\}\}/g, quickRefWithNewline);
-
-  // For global install, rewrite relative script paths to absolute ~/root/ paths
-  if (isGlobal) {
-    const globalPrefix = `~/${config.folderStructure.root}/`;
-    content = content.replace(
-      /python3 skills\//g,
-      `python3 ${globalPrefix}skills/`
-    );
-  }
 
   return frontmatter + content;
 }
@@ -217,19 +262,124 @@ export async function listBundledSubSkills(): Promise<string[]> {
 }
 
 /**
+ * True when dir holds a copy of a bundled sub-skill. Every bundled SKILL.md
+ * declares `author: claudekit`, so a user's own folder of the same name is
+ * neither overwritten by `init --force` nor deleted by uninstall.
+ */
+export async function isBundledSubSkill(dir: string): Promise<boolean> {
+  try {
+    const content = await readFile(join(dir, 'SKILL.md'), 'utf-8');
+    const frontmatter = content.match(/^---\r?\n([\s\S]*?)\r?\n---/)?.[1] ?? '';
+    return /^\s*author:\s*["']?claudekit["']?\s*$/m.test(frontmatter);
+  } catch {
+    return false;
+  }
+}
+
+async function* subSkillsToCopy(skillsParentDir: string, force: boolean): AsyncGenerator<string> {
+  for (const name of await listBundledSubSkills()) {
+    const target = join(skillsParentDir, name);
+    if (!(await exists(target)) || (force && (await isBundledSubSkill(target)))) {
+      yield name;
+    }
+  }
+}
+
+/**
+ * Paths of an earlier layout of aiType that exist under baseDir: the old skill
+ * file, the orchestrator folder and the bundled sub-skills left next to it.
+ * A sub-skill folder only counts when it holds a SKILL.md, so a user's own
+ * folder of the same name (e.g. `.github/prompts/design`) is left alone.
+ */
+export async function findLegacyInstallPaths(baseDir: string, aiType: string): Promise<string[]> {
+  const layout = LEGACY_LAYOUTS[aiType];
+  if (!layout) return [];
+
+  const found: string[] = [];
+  for (const skillFile of layout.skillFiles) {
+    if (await exists(join(baseDir, skillFile))) found.push(skillFile);
+  }
+  for (const parent of layout.skillsParents) {
+    const orchestratorDir = `${parent}/ui-ux-pro-max`;
+    if (await exists(join(baseDir, orchestratorDir))) found.push(orchestratorDir);
+    for (const name of await listBundledSubSkills()) {
+      const subSkillDir = `${parent}/${name}`;
+      if (await exists(join(baseDir, subSkillDir, 'SKILL.md'))) found.push(subSkillDir);
+    }
+  }
+  return found;
+}
+
+/**
+ * Remove an earlier layout of aiType from baseDir. Returns the removed paths.
+ */
+export async function removeLegacyInstall(baseDir: string, aiType: string): Promise<string[]> {
+  const found = await findLegacyInstallPaths(baseDir, aiType);
+  for (const path of found) {
+    await rm(join(baseDir, path), { recursive: true, force: true });
+  }
+  return found;
+}
+
+/**
  * Install the bundled sub-skills as siblings of the orchestrator skill, so a
  * single `uipro init` delivers all 7 skills instead of only ui-ux-pro-max.
  */
 async function copySubSkills(skillsParentDir: string, force: boolean): Promise<void> {
   const skillsSource = join(ASSETS_DIR, 'skills');
-  if (!(await exists(skillsSource))) return;
-
-  for (const name of await listBundledSubSkills()) {
+  for await (const name of subSkillsToCopy(skillsParentDir, force)) {
     const target = join(skillsParentDir, name);
-    if (await exists(target) && !force) continue;
     await mkdir(target, { recursive: true });
     await cp(join(skillsSource, name), target, { recursive: true });
   }
+}
+
+/**
+ * Resolve every path an install touches for one platform. Shared by the real
+ * install (generatePlatformFiles) and the read-only preview
+ * (planPlatformInstallActions) so the two can never disagree.
+ */
+function resolveInstallPaths(
+  config: PlatformConfig,
+  targetDir: string,
+  isGlobal: boolean
+): {
+  baseDir: string;
+  skillDir: string;
+  skillFilePath: string;
+  dataDir: string;
+  skillsParentDir: string;
+} {
+  // For global install, target the user's home directory
+  const effectiveDir = isGlobal ? homedir() : targetDir;
+  const root = platformRoot(config, isGlobal);
+
+  // Determine full skill directory path
+  const skillDir = join(
+    effectiveDir,
+    root,
+    config.folderStructure.skillPath
+  );
+  const skillFilePath = join(skillDir, config.folderStructure.filename);
+
+  // Copy data and scripts into the data directory (may differ from skill file location)
+  const dataDir = config.folderStructure.dataPath
+    ? join(effectiveDir, root, config.folderStructure.dataPath)
+    : skillDir;
+
+  // The skills parent is the orchestrator's parent dir (skills/ for most
+  // platforms, steering/ for kiro) — derived, not hardcoded. For platforms
+  // with a separate dataPath (amazonq), the orchestrator's data dir is the
+  // anchor.
+  const skillsParentDir = join(
+    effectiveDir,
+    root,
+    config.folderStructure.dataPath
+      ? dirname(config.folderStructure.dataPath)
+      : dirname(config.folderStructure.skillPath)
+  );
+
+  return { baseDir: effectiveDir, skillDir, skillFilePath, dataDir, skillsParentDir };
 }
 
 /**
@@ -245,15 +395,10 @@ export async function generatePlatformFiles(
 ): Promise<string[]> {
   const config = await loadPlatformConfig(aiType);
   const createdFolders: string[] = [];
-
-  // For global install, target the user's home directory
-  const effectiveDir = isGlobal ? homedir() : targetDir;
-
-  // Determine full skill directory path
-  const skillDir = join(
-    effectiveDir,
-    config.folderStructure.root,
-    config.folderStructure.skillPath
+  const { baseDir, skillDir, skillFilePath, dataDir, skillsParentDir } = resolveInstallPaths(
+    config,
+    targetDir,
+    isGlobal
   );
 
   // Create directory structure
@@ -261,7 +406,6 @@ export async function generatePlatformFiles(
 
   // Render and write skill file (pass isGlobal to adjust paths)
   const skillContent = await renderSkillFile(config, isGlobal);
-  const skillFilePath = join(skillDir, config.folderStructure.filename);
 
   const fileAlreadyExists = await exists(skillFilePath);
   if (fileAlreadyExists && !force) {
@@ -269,24 +413,111 @@ export async function generatePlatformFiles(
     return [];
   }
 
-  await writeFile(skillFilePath, skillContent, 'utf-8');
-  createdFolders.push(config.folderStructure.root);
-
-  // Copy data and scripts into the skill directory (self-contained)
-  await copyDataAndScripts(skillDir);
+  await mkdir(dataDir, { recursive: true });
+  await copyDataAndScripts(dataDir);
 
   // Install the sibling sub-skills (banner-design, brand, design, ...) next to
-  // the orchestrator so all 7 skills are delivered. The skills parent is the
-  // orchestrator's parent dir (skills/ for most platforms, prompts/ for
-  // copilot, steering/ for kiro) — derived, not hardcoded.
-  const skillsParentDir = join(
-    effectiveDir,
-    config.folderStructure.root,
-    dirname(config.folderStructure.skillPath)
-  );
+  // the orchestrator so all 7 skills are delivered.
   await copySubSkills(skillsParentDir, force);
 
+  // The new layout replaces an earlier one (copilot's .github/prompts/ install).
+  for (const path of await removeLegacyInstall(baseDir, aiType)) {
+    console.log(`  Removed legacy install: ${join(baseDir, path)}`);
+  }
+
+  // Write SKILL.md last so an interrupted asset copy leaves retries unblocked.
+  await writeFile(skillFilePath, skillContent, 'utf-8');
+  createdFolders.push(platformRoot(config, isGlobal));
+
   return createdFolders;
+}
+
+/**
+ * Preview the actions generatePlatformFiles would take for one AI type,
+ * without writing anything. Used by `uipro init --dry-run`.
+ */
+export async function planPlatformInstallActions(
+  targetDir: string,
+  aiType: string,
+  isGlobal = false,
+  force = false
+): Promise<string[]> {
+  const config = await loadPlatformConfig(aiType);
+  const { baseDir, skillFilePath, dataDir, skillsParentDir } = resolveInstallPaths(config, targetDir, isGlobal);
+
+  const actions: string[] = [];
+  const skillFileExists = await exists(skillFilePath);
+  if (skillFileExists && !force) {
+    return [`Would skip (exists, use --force): ${skillFilePath}`];
+  }
+  actions.push(`Would write: ${skillFilePath}`);
+  actions.push(`Would copy data + scripts: ${dataDir}`);
+
+  const subSkills: string[] = [];
+  for await (const name of subSkillsToCopy(skillsParentDir, force)) {
+    subSkills.push(name);
+  }
+  if (subSkills.length > 0) {
+    actions.push(
+      `Would copy ${subSkills.length} sub-skills (${subSkills.join(', ')}): ${skillsParentDir}`
+    );
+  }
+
+  for (const path of await findLegacyInstallPaths(baseDir, aiType)) {
+    actions.push(`Would remove legacy install: ${join(baseDir, path)}`);
+  }
+
+  return actions;
+}
+
+/**
+ * Preview the actions generateAllPlatformFiles would take, grouped per unique
+ * platform layout, without writing anything. Used by `uipro init --dry-run`.
+ */
+export async function planAllPlatformInstallActions(
+  targetDir: string,
+  isGlobal = false,
+  force = false
+): Promise<Map<string, string[]>> {
+  const planned = new Map<string, string[]>();
+  const generatedSkillFiles = new Set<string>();
+
+  for (const aiType of Object.keys(AI_TO_PLATFORM)) {
+    try {
+      const config = await loadPlatformConfig(aiType);
+      const skillFile = join(
+        config.folderStructure.root,
+        config.folderStructure.skillPath,
+        config.folderStructure.filename
+      );
+      if (generatedSkillFiles.has(skillFile)) continue;
+      generatedSkillFiles.add(skillFile);
+
+      planned.set(aiType, await planPlatformInstallActions(targetDir, aiType, isGlobal, force));
+    } catch {
+      // Skip if config doesn't exist
+    }
+  }
+
+  return planned;
+}
+
+export interface PlatformInstallFailure {
+  aiType: string;
+  error: string;
+}
+
+export class PartialInstallError extends Error {
+  readonly installedFolders: string[];
+  readonly failures: PlatformInstallFailure[];
+
+  constructor(installedFolders: string[], failures: PlatformInstallFailure[]) {
+    const summary = failures.map(f => `${f.aiType} (${f.error})`).join(', ');
+    super(`Failed to install for ${failures.length} platform(s): ${summary}`);
+    this.name = 'PartialInstallError';
+    this.installedFolders = installedFolders;
+    this.failures = failures;
+  }
 }
 
 /**
@@ -295,6 +526,7 @@ export async function generatePlatformFiles(
 export async function generateAllPlatformFiles(targetDir: string, isGlobal = false, force = false): Promise<string[]> {
   const allFolders = new Set<string>();
   const generatedSkillFiles = new Set<string>();
+  const failures: PlatformInstallFailure[] = [];
 
   for (const aiType of Object.keys(AI_TO_PLATFORM)) {
     try {
@@ -309,12 +541,20 @@ export async function generateAllPlatformFiles(targetDir: string, isGlobal = fal
       const folders = await generatePlatformFiles(targetDir, aiType, isGlobal, force);
       generatedSkillFiles.add(skillFile);
       folders.forEach(f => allFolders.add(f));
-    } catch {
-      // Skip if generation fails for a platform
+    } catch (error) {
+      failures.push({
+        aiType,
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 
-  return Array.from(allFolders);
+  const installedFolders = Array.from(allFolders);
+  if (failures.length > 0) {
+    throw new PartialInstallError(installedFolders, failures);
+  }
+
+  return installedFolders;
 }
 
 /**
