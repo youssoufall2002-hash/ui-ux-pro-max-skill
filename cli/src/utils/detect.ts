@@ -7,10 +7,31 @@ interface DetectionResult {
   suggested: AIType | null;
 }
 
+// Files and folders only GitHub Copilot reads (see the Copilot customization
+// cheat sheet), plus its personal skills folder for global installs. Most
+// repositories have a .github/ folder for workflows, so it alone says nothing.
+const COPILOT_MARKERS = [
+  join('.github', 'copilot-instructions.md'),
+  join('.github', 'instructions'),
+  join('.github', 'prompts'),
+  join('.github', 'agents'),
+  join('.github', 'skills'),
+  join('.github', 'hooks'),
+  join('.copilot', 'skills'),
+];
+
+const AGENTS_SHARED_TYPES: readonly ConcreteAIType[] = [
+  'antigravity',
+  'codex',
+  'universal',
+  'openclaw',
+];
+
 export function detectAIType(cwd: string = process.cwd()): DetectionResult {
   const detected: ConcreteAIType[] = [];
+  const hasSharedAgentsDir = existsSync(join(cwd, '.agents'));
 
-  if (existsSync(join(cwd, '.claude'))) {
+  if (existsSync(join(cwd, '.claude')) || existsSync(join(cwd, '.claude-plugin'))) {
     detected.push('claude');
   }
   if (existsSync(join(cwd, '.cursor'))) {
@@ -19,13 +40,12 @@ export function detectAIType(cwd: string = process.cwd()): DetectionResult {
   if (existsSync(join(cwd, '.windsurf'))) {
     detected.push('windsurf');
   }
-  if (existsSync(join(cwd, '.agents'))) {
-    detected.push('antigravity');
-    detected.push('codex');
+  if (hasSharedAgentsDir) {
+    detected.push(...AGENTS_SHARED_TYPES);
   } else if (existsSync(join(cwd, '.agent'))) {
     detected.push('antigravity');
   }
-  if (existsSync(join(cwd, '.github'))) {
+  if (COPILOT_MARKERS.some(marker => existsSync(join(cwd, marker)))) {
     detected.push('copilot');
   }
   if (existsSync(join(cwd, '.kiro'))) {
@@ -70,17 +90,37 @@ export function detectAIType(cwd: string = process.cwd()): DetectionResult {
   if (existsSync(join(cwd, '.codewhale'))) {
     detected.push('codewhale');
   }
+  if (existsSync(join(cwd, '.zcode'))) {
+    detected.push('zcode');
+  }
+  if (
+    existsSync(join(cwd, '.autoclaw')) ||
+    existsSync(join(cwd, 'skills', 'ui-ux-pro-max', 'SKILL.md')) ||
+    // Global installs (`--global`) go to ~/.openclaw-autoclaw/skills/.
+    existsSync(join(cwd, '.openclaw-autoclaw', 'skills', 'ui-ux-pro-max'))
+  ) {
+    detected.push('autoclaw');
+  }
+  if (existsSync(join(cwd, '.kimi-code'))) {
+    detected.push('kimi');
+  }
+  if (existsSync(join(cwd, '.minimax'))) {
+    detected.push('minimax');
+  }
+  if (existsSync(join(cwd, '.amazonq'))) {
+    detected.push('amazonq');
+  }
 
   // Suggest based on what's detected
   let suggested: AIType | null = null;
   if (detected.length === 1) {
     suggested = detected[0];
   } else if (
-    detected.length === 2 &&
-    detected.includes('antigravity') &&
-    detected.includes('codex')
+    hasSharedAgentsDir &&
+    detected.length === AGENTS_SHARED_TYPES.length &&
+    detected.every(type => AGENTS_SHARED_TYPES.includes(type))
   ) {
-    // Both platforms share `.agents`; avoid suggesting an install for every AI.
+    // Platforms share `.agents`; avoid suggesting an install for every AI.
     suggested = 'codex';
   } else if (detected.length > 1) {
     suggested = 'all';
@@ -100,7 +140,7 @@ export function getAITypeDescription(aiType: AIType): string {
     case 'antigravity':
       return 'Antigravity (.agents/skills/)';
     case 'copilot':
-      return 'GitHub Copilot (.github/prompts/)';
+      return 'GitHub Copilot (.github/skills/)';
     case 'kiro':
       return 'Kiro (.kiro/steering/)';
     case 'codex':
@@ -129,6 +169,20 @@ export function getAITypeDescription(aiType: AIType): string {
       return 'Augment (.augment/skills/)';
     case 'codewhale':
       return 'CodeWhale (.codewhale/skills/)';
+    case 'zcode':
+      return 'ZCode (.zcode/skills/)';
+    case 'kimi':
+      return 'Kimi Code (.kimi-code/skills/)';
+    case 'minimax':
+      return 'MiniMax Code (.minimax/skills/)';
+    case 'amazonq':
+      return 'Amazon Q Developer (.amazonq/rules/)';
+    case 'openclaw':
+      return 'OpenClaw (.agents/skills/)';
+    case 'autoclaw':
+      return 'AutoClaw (skills/ locally, ~/.openclaw-autoclaw/skills/ globally)';
+    case 'universal':
+      return 'Universal (.agents/skills/)';
     case 'all':
       return 'All AI assistants';
   }

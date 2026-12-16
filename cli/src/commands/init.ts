@@ -7,7 +7,13 @@ import prompts from 'prompts';
 import type { AIType } from '../types/index.js';
 import { AI_TYPES } from '../types/index.js';
 import { copyFolders, installFromZip, createTempDir, cleanup } from '../utils/extract.js';
-import { generatePlatformFiles, generateAllPlatformFiles } from '../utils/template.js';
+import {
+  generatePlatformFiles,
+  generateAllPlatformFiles,
+  planPlatformInstallActions,
+  planAllPlatformInstallActions,
+  PartialInstallError,
+} from '../utils/template.js';
 import { detectAIType, getAITypeDescription } from '../utils/detect.js';
 import { logger } from '../utils/logger.js';
 import {
@@ -34,6 +40,7 @@ interface InitOptions {
   offline?: boolean;
   legacy?: boolean; // Use old ZIP-based install
   global?: boolean; // Install to home directory (global mode)
+  dryRun?: boolean; // Preview install actions without writing files
   token?: string; // GitHub PAT for higher API rate limits
 }
 
@@ -76,11 +83,6 @@ async function tryGitHubInstall(
 
     return copiedFolders;
   } catch (error) {
-    // Cleanup temp directory on error
-    if (tempDir) {
-      await cleanup(tempDir);
-    }
-
     if (error instanceof GitHubRateLimitError) {
       spinner.warn(`GitHub rate limit reached, falling back to bundled assets.\n${getGitHubTokenGuidance()}`);
       return null;
@@ -100,6 +102,10 @@ async function tryGitHubInstall(
     // Unknown errors - still fall back
     spinner.warn('Download failed, using template generation...');
     return null;
+  } finally {
+    if (tempDir) {
+      await cleanup(tempDir);
+    }
   }
 }
 
@@ -124,7 +130,15 @@ async function templateInstall(
   return generatePlatformFiles(targetDir, aiType, isGlobal, force);
 }
 
-export async function initCommand(options: InitOptions): Promise<void> {
+export interface InitDependencies {
+  cwd?: string;
+  exit?: (code: number) => void;
+}
+
+export async function initCommand(
+  options: InitOptions,
+  deps: InitDependencies = {}
+): Promise<void> {
   logger.title('UI/UX Pro Max Installer');
 
   let aiType = options.ai;
@@ -160,8 +174,32 @@ export async function initCommand(options: InitOptions): Promise<void> {
   const modeLabel = isGlobal ? ' (global)' : '';
   logger.info(`Installing for: ${chalk.cyan(getAITypeDescription(aiType))}${modeLabel}`);
 
+  const cwd = deps.cwd ?? process.cwd();
+  const exit = deps.exit ?? ((code: number) => process.exit(code));
+
+  // Dry run: print what the install would do, write nothing, exit 0
+  if (options.dryRun) {
+    console.log();
+    logger.info('Planned install actions (nothing will be written):');
+
+    if (aiType === 'all') {
+      const planned = await planAllPlatformInstallActions(cwd, isGlobal, options.force);
+      planned.forEach((actions, type) => {
+        console.log();
+        console.log(chalk.bold(getAITypeDescription(type as AIType)));
+        actions.forEach(action => console.log(`  ${chalk.cyan('·')} ${action}`));
+      });
+    } else {
+      const actions = await planPlatformInstallActions(cwd, aiType, isGlobal, options.force);
+      actions.forEach(action => console.log(`  ${chalk.cyan('·')} ${action}`));
+    }
+
+    console.log();
+    logger.success('Dry run complete — no files were written.');
+    return;
+  }
+
   const spinner = ora('Installing files...').start();
-  const cwd = process.cwd();
   let copiedFolders: string[] = [];
   let installMethod = 'template';
 
@@ -217,10 +255,27 @@ export async function initCommand(options: InitOptions): Promise<void> {
     console.log(chalk.dim('  2. Try: "Build a landing page for a SaaS product"'));
     console.log();
   } catch (error) {
+    if (error instanceof PartialInstallError) {
+      spinner.fail('Installation partially failed');
+      if (error.installedFolders.length > 0) {
+        console.log();
+        logger.info('Installed folders:');
+        error.installedFolders.forEach(folder => {
+          console.log(`  ${chalk.green('+')} ${folder}`);
+        });
+      }
+      console.log();
+      logger.error('Failed platforms:');
+      error.failures.forEach(({ aiType: failedPlatform, error: reason }) => {
+        console.log(`  ${chalk.red('x')} ${failedPlatform}: ${reason}`);
+      });
+      exit(1);
+      return;
+    }
     spinner.fail('Installation failed');
     if (error instanceof Error) {
       logger.error(error.message);
     }
-    process.exit(1);
+    exit(1);
   }
 }
